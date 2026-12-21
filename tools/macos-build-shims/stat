@@ -1,0 +1,7 @@
+#!/bin/bash
+# Minimal GNU-stat-compatible shim over BSD stat, for `-c%s` (file size).
+if [ "$1" = "-c%s" ]; then
+  shift
+  exec /usr/bin/stat -f%z "$@"
+fi
+exec /usr/bin/stat "$@"

@@ -1,0 +1,34 @@
+#!/bin/bash
+# Minimal shim replacing PowerShell's gen_version.ps1 / clean step on macOS.
+args=("$@")
+# Handle: pwsh -NoProfile -NonInteractive -File gen_version.ps1
+for ((i=0; i<${#args[@]}; i++)); do
+  if [ "${args[$i]}" = "-File" ]; then
+    script="${args[$((i+1))]}"
+    if [ "$(basename "$script")" = "gen_version.ps1" ]; then
+      BUILD_NUM_FILE="build_number.txt"
+      [ -f "$BUILD_NUM_FILE" ] || echo 0 > "$BUILD_NUM_FILE"
+      num=$(( $(cat "$BUILD_NUM_FILE") + 1 ))
+      echo "$num" > "$BUILD_NUM_FILE"
+      git_hash=$(git describe --always --dirty=-dirty 2>/dev/null)
+      [ -z "$git_hash" ] && git_hash="unknown"
+      ts=$(date '+%Y-%m-%d %H:%M:%S')
+      cat > version_info.h << EOH
+#pragma once
+#define BUILD_NUMBER $num
+#define BUILD_TIMESTAMP "$ts"
+#define GIT_HASH "$git_hash"
+EOH
+      echo "[mk] build #$num  git:$git_hash  $ts"
+      exit 0
+    fi
+  fi
+  if [ "${args[$i]}" = "-Command" ]; then
+    # clean target: just remove known artifacts ourselves, ignore the PS syntax
+    find . -maxdepth 1 -name '*.o' -delete 2>/dev/null
+    find ../smolrtsp -name '*.o' -delete 2>/dev/null
+    rm -f ak_rtsp isp_dump isp_hook.so flash_tool patch_div0 version_info.h
+    exit 0
+  fi
+done
+exit 0

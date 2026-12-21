@@ -1,0 +1,9 @@
+# Never commit camera firmware dumps, proprietary binaries, or secrets
+*.bin
+*.squashfs
+app_extracted/
+app_patched/
+backup_*/
+*.ini
+!**/*.example.ini
+.DS_Store
