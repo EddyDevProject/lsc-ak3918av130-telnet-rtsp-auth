@@ -1,10 +1,12 @@
-# LSC AK3918AV130 — De-Tuyafication on macOS + Permanent Telnet + RTSP Auth
+# LSC AK3918AV130 — Permanent Telnet + RTSP Auth
 
 A field report and patch set for turning the **LSC Smart Connect Indoor IP Camera
 1080p** (Action SKU `SI B26101`, model `3215672.2`, Anyka AK3918AV130 SoC) into a
-fully local, cloud-free RTSP camera — built entirely on **macOS** (no Windows/WSL),
-with **network-only telnet access** (no soldering), **permanent root access**
-(survives without an SD card), and **RTSP Basic Auth** added to the stream.
+fully local, cloud-free RTSP camera, with **network-only telnet access** (no
+soldering), **permanent root access** (survives without an SD card), and
+**RTSP Basic Auth** added to the stream. Build tooling is compatible with
+native **macOS** as well as the upstream Windows+WSL path — no Windows or WSL
+required.
 
 This repo does not reinvent the core firmware work. It stands entirely on three
 community projects (credited below) and documents, as patches and notes, the
