@@ -1,0 +1,479 @@
+diff --git a/src/ak_rtsp/Makefile b/src/ak_rtsp/Makefile
+index 8f49a07..284a0cc 100644
+--- a/src/ak_rtsp/Makefile
++++ b/src/ak_rtsp/Makefile
+@@ -43,6 +43,7 @@ SRCS    = main.c \
+           ae.c \
+           aec_custom.c \
+           night.c \
++          osd.c \
+           control.c \
+           version.c \
+           $(wildcard ../smolrtsp/src/*.c) \
+diff --git a/src/ak_rtsp/main.c b/src/ak_rtsp/main.c
+index 4be85f9..edf5443 100644
+--- a/src/ak_rtsp/main.c
++++ b/src/ak_rtsp/main.c
+@@ -21,6 +21,7 @@
+ #include "aec_custom.h"
+ #endif
+ #include "night.h"
++#include "osd.h"
+ #include "control.h"
+ #include "vi.h"
+ #include "venc.h"
+@@ -272,6 +273,18 @@ int main(int argc, char **argv)
+ 
+     night_start();  /* needs AE samples flowing, so start after ae_start() */
+ 
++    /* osd_start() is intentionally NOT called here. The on-screen date/time
++     * overlay (osd.c) is a documented work-in-progress: the VPSS region
++     * registers and enables correctly (confirmed on real hardware), but
++     * actual pixel content never reaches the hardware compositor -- the
++     * driver appears to require the full per-frame op=5/op=4 "get dma buf"
++     * handshake with a kernel-returned buffer (see FUN_00122d88 in
++     * anyka_ipc), not just a one-time registration against our own ION
++     * buffer. Enabling the region without that handshake only produces a
++     * solid black rectangle, which is worse than no overlay. See osd.c's
++     * header comment for the full reverse-engineering trail if resuming
++     * this later. */
++
+     /* Non-fatal: video streaming must keep working even if mic capture
+      * fails to init (e.g. an audio device race — a supervisor-respawned
+      * anyka_ipc could still be holding it in some future scenario we
+diff --git a/src/ak_rtsp/osd.c b/src/ak_rtsp/osd.c
+new file mode 100644
+index 0000000..921dea9
+--- /dev/null
++++ b/src/ak_rtsp/osd.c
+@@ -0,0 +1,410 @@
++/*
++ * On-screen date/time overlay.
++ *
++ * Reverse-engineered from anyka_ipc (stock Tuya binary) via Ghidra. Four
++ * independent pieces, each with a different confidence level — see the
++ * comment above each section. This is new, from-scratch code: it does not
++ * call into anyka_ipc (which is removed from this firmware) and does not
++ * link against any vendor userspace library (none export this code
++ * dynamically — see docs/07-osd-overlay.md for the full trail). It talks
++ * directly to the same two kernel drivers the rest of ak_rtsp already
++ * uses (ak_isp.ko via g_isp_fd, and the standard /dev/ion allocator).
++ *
++ * CONFIRMED pieces (safe, verified independently of the camera):
++ *   - Font format: /usr/local/ak_font_16.bin is a plain, standard VGA
++ *     8x16 1bpp console font (the classic CP437 ROM font layout) —
++ *     glyph for ASCII code C is 16 bytes at offset C*16, each byte one
++ *     8-pixel row, MSB first. Verified by decoding '0'-'9', ':', '-',
++ *     '/', 'A', 'P', 'M', space and getting exactly the expected shapes.
++ *     Nothing proprietary here; direct array indexing, no parsing.
++ *   - Timestamp string format: anyka_ipc's own code (FUN_000c49ac in the
++ *     stock binary) builds it with plain time()/localtime()/sprintf —
++ *     reproduced here as-is.
++ *   - ISP tunnel mechanism: same ioctl(g_isp_fd, ISP_IOCTL_CMD,
++ *     isp_cmd_wrapper) already used throughout isp.c/ae.c/night.c for
++ *     every other ISP control. ISP_INNER_OSD_USER_PARAMS was already a
++ *     known (but unused) constant in ak_ioctls.h; confirmed exactly by
++ *     decompiling Ak_ISP_Set_OSD_Params -> pp_set_osd_ioctl.
++ *   - DMA buffer allocator: /dev/ion, the standard upstream Linux ION
++ *     API (drivers/staging/android/uapi/ion.h in OpenIPC/linux's
++ *     anyka-ak3918ev300 branch — same SoC family, GPL kernel source).
++ *     ION_IOC_ALLOC = 0 (nr), ION_IOC_SHARE/MAP = 4 (nr), struct
++ *     ion_fd_data{handle,fd} for the second call, then mmap() the fd.
++ *     All confirmed against public source.
++ *
++ * BEST-EFFORT pieces (reconstructed from decompiled pseudocode only, no
++ * public reference, NOT verified against real hardware yet):
++ *   - struct osd_region_attr below: anyka_ipc extends the stock 20-byte
++ *     ion_allocation_data with 2 extra trailing output words (confirmed
++ *     by the ioctl's own encoded size, 0x1c=28 bytes, vs. the stock
++ *     struct's 20) — word[4]=handle (confirmed usage), word[5] consumed
++ *     by anyka_ipc as a physical/kernel address (confirmed usage),
++ *     word[6] unused by any code path we traced (left zeroed here).
++ *   - The 0x84-byte VPSS region-attr payload sent via
++ *     ISP_INNER_OSD_USER_PARAMS: field order/sizes for the first 0x22
++ *     bytes come directly from consecutive Ghidra stack-slot gaps in
++ *     ak_osd_create_canvas (4-byte gaps = int fields, 2-byte gaps =
++ *     uint16 fields, matching each field's assigned width) — reliable
++ *     for relative offsets, but the buffer-address fields (paddr/vaddr)
++ *     placement at +0x20/+0x24 is inferred from call order, not proven
++ *     byte-exact. Everything past +0x28 is zeroed/reserved: unknown.
++ *
++ * If this doesn't light up on the stream (or the kernel log shows an
++ * ISP_INNER_OSD_USER_PARAMS ioctl error), the struct layout above is the
++ * first thing to re-check — isp_tunnel() already logs strerror() on
++ * failure, same as every other ISP call in this codebase.
++ */
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include <stdint.h>
++#include <stdbool.h>
++#include <unistd.h>
++#include <fcntl.h>
++#include <pthread.h>
++#include <sys/ioctl.h>
++#include <sys/mman.h>
++#include <errno.h>
++
++#include "ak_rtsp.h"
++#include "isp.h"
++#include "ak_ioctls.h"
++#include "osd.h"
++
++/* -------------------------------------------------------------------------
++ * ION DMA buffer allocator (CONFIRMED: standard /dev/ion ABI, see header
++ * comment above; the 2 trailing words are the Anyka-specific extension).
++ * ------------------------------------------------------------------------- */
++
++#define ION_DEV             "/dev/ion"
++#define ION_IOC_ALLOC_ANYKA 0xc01c4900u  /* _IOWR('I',0, struct ion_allocation_data_anyka) */
++#define ION_IOC_SHARE       0xc0084904u  /* _IOWR('I',4, struct ion_fd_data) */
++
++struct ion_allocation_data_anyka {
++    uint32_t len;          /* +0x00 in: bytes to allocate */
++    uint32_t align;        /* +0x04 in: 0x20 (32-byte alignment, matches anyka_ipc) */
++    uint32_t heap_id_mask; /* +0x08 in: 0xff (all heaps, matches anyka_ipc) */
++    uint32_t flags;        /* +0x0c in: 4 (vendor-specific; matches anyka_ipc) */
++    uint32_t handle;       /* +0x10 out: ION handle, feeds ion_fd_data below */
++    uint32_t phys_addr;    /* +0x14 out: physical/kernel address (BEST-EFFORT) */
++    uint32_t _reserved;    /* +0x18 out: unused by any traced call path */
++};
++
++struct ion_fd_data {
++    uint32_t handle;
++    int32_t  fd;
++};
++
++struct osd_dma_buf {
++    void    *vaddr;   /* mmap'd userspace pointer — write pixels here */
++    uint32_t paddr;   /* physical address — goes into the VPSS struct */
++    uint32_t len;
++    int      share_fd;
++};
++
++static int g_ion_fd = -1;
++
++static int osd_dma_alloc(size_t len, struct osd_dma_buf *out)
++{
++    memset(out, 0, sizeof(*out));
++
++    if (g_ion_fd < 0) {
++        g_ion_fd = open(ION_DEV, O_RDWR);
++        if (g_ion_fd < 0) {
++            perror("[osd] open /dev/ion");
++            return -1;
++        }
++    }
++
++    struct ion_allocation_data_anyka alloc = {
++        .len = (uint32_t)len,
++        .align = 0x20,
++        .heap_id_mask = 0xff,
++        .flags = 4,
++    };
++    if (ioctl(g_ion_fd, ION_IOC_ALLOC_ANYKA, &alloc) < 0) {
++        fprintf(stderr, "[osd] ION_IOC_ALLOC: %s\n", strerror(errno));
++        return -1;
++    }
++
++    struct ion_fd_data fd_data = { .handle = alloc.handle, .fd = -1 };
++    if (ioctl(g_ion_fd, ION_IOC_SHARE, &fd_data) < 0) {
++        fprintf(stderr, "[osd] ION_IOC_SHARE: %s\n", strerror(errno));
++        return -1;
++    }
++
++    void *vaddr = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd_data.fd, 0);
++    if (vaddr == MAP_FAILED) {
++        perror("[osd] mmap ion buffer");
++        close(fd_data.fd);
++        return -1;
++    }
++
++    out->vaddr    = vaddr;
++    out->paddr    = alloc.phys_addr;
++    out->len      = (uint32_t)len;
++    out->share_fd = fd_data.fd;
++    return 0;
++}
++
++/* Standard Linux dma-buf cache-sync UAPI (include/uapi/linux/dma-buf.h,
++ * upstream since v3.13 -- CONFIRMED generic kernel ABI, not Anyka-specific).
++ * The ION buffer we mmap() is ordinary cached CPU memory; without this, our
++ * pixel writes can sit in CPU cache while VPSS reads physical RAM directly,
++ * which matches exactly what was observed on the first hardware test: the
++ * OSD region appeared (correct position/size, see fix above) but as a
++ * solid black box with no visible glyphs. */
++struct dma_buf_sync {
++    uint64_t flags;
++};
++#define DMA_BUF_SYNC_READ  (1u << 0)
++#define DMA_BUF_SYNC_WRITE (2u << 0)
++#define DMA_BUF_SYNC_START (0u << 2)
++#define DMA_BUF_SYNC_END   (1u << 2)
++#define DMA_BUF_IOCTL_SYNC 0x40086200u /* _IOW('b', 0, struct dma_buf_sync) */
++
++static void osd_dma_sync(int share_fd, int end)
++{
++    struct dma_buf_sync sync = {
++        .flags = DMA_BUF_SYNC_WRITE | (end ? DMA_BUF_SYNC_END : DMA_BUF_SYNC_START),
++    };
++    if (ioctl(share_fd, DMA_BUF_IOCTL_SYNC, &sync) < 0) {
++        fprintf(stderr, "[osd] DMA_BUF_IOCTL_SYNC(%s): %s\n",
++                end ? "end" : "start", strerror(errno));
++    }
++}
++
++/* -------------------------------------------------------------------------
++ * Font (CONFIRMED: standard VGA 8x16 1bpp console font, see header comment).
++ * ------------------------------------------------------------------------- */
++
++#define FONT_PATH   "/usr/local/ak_font_16.bin"
++#define GLYPH_W     8
++#define GLYPH_H     16
++
++static uint8_t *g_font_data = NULL;
++static size_t   g_font_size = 0;
++
++static int osd_font_load(void)
++{
++    FILE *f = fopen(FONT_PATH, "rb");
++    if (!f) { perror("[osd] open font"); return -1; }
++    fseek(f, 0, SEEK_END);
++    long sz = ftell(f);
++    fseek(f, 0, SEEK_SET);
++    if (sz < 256 * GLYPH_H) { fprintf(stderr, "[osd] font file too small\n"); fclose(f); return -1; }
++    g_font_data = malloc((size_t)sz);
++    if (!g_font_data) { fclose(f); return -1; }
++    if (fread(g_font_data, 1, (size_t)sz, f) != (size_t)sz) {
++        fprintf(stderr, "[osd] short font read\n");
++        free(g_font_data); g_font_data = NULL;
++        fclose(f);
++        return -1;
++    }
++    fclose(f);
++    g_font_size = (size_t)sz;
++    return 0;
++}
++
++/* Blit one ASCII glyph into an 8bpp grayscale canvas row-major buffer.
++ * fg/bg are 0-255 intensity; canvas_stride is bytes per row. */
++static void osd_blit_glyph(uint8_t *canvas, int canvas_stride,
++                            int x, int y, unsigned char ch,
++                            uint8_t fg, uint8_t bg)
++{
++    if ((size_t)(ch + 1) * GLYPH_H > g_font_size) return; /* out of font table */
++    const uint8_t *glyph = g_font_data + (unsigned)ch * GLYPH_H;
++    for (int row = 0; row < GLYPH_H; row++) {
++        uint8_t bits = glyph[row];
++        uint8_t *dst = canvas + (y + row) * canvas_stride + x;
++        for (int col = 0; col < GLYPH_W; col++) {
++            dst[col] = (bits & (0x80 >> col)) ? fg : bg;
++        }
++    }
++}
++
++static void osd_blit_string(uint8_t *canvas, int canvas_stride,
++                             int x, int y, const char *s,
++                             uint8_t fg, uint8_t bg)
++{
++    for (int i = 0; s[i]; i++) {
++        osd_blit_glyph(canvas, canvas_stride, x + i * GLYPH_W, y, (unsigned char)s[i], fg, bg);
++    }
++}
++
++/* -------------------------------------------------------------------------
++ * VPSS/ISP OSD canvas (BEST-EFFORT struct layout — see header comment).
++ * ------------------------------------------------------------------------- */
++
++#define OSD_CHANNEL      0   /* main 1920x1080 channel */
++#define OSD_REGION       0   /* first (only) OSD region we use */
++#define OSD_POS_X        16
++#define OSD_POS_Y        16
++#define OSD_STR_MAXLEN   32
++#define OSD_CANVAS_W     (GLYPH_W * OSD_STR_MAXLEN)
++#define OSD_CANVAS_H     GLYPH_H
++#define OSD_PAYLOAD_SIZE 0x84
++
++/* Sub-operation codes consumed by anyka_ipc's ak_vpss_osd_set_param
++ * switch (confirmed by decompilation of that function). The small integers
++ * below (1-5) are the *caller-facing* op numbers anyka_ipc itself uses --
++ * ak_vpss_osd_set_param reads that field, then OVERWRITES it in place with
++ * one of 5 raw ioctl "inner" codes before forwarding the struct down to
++ * Ak_ISP_Set_OSD_Params/pp_set_osd_ioctl/isp_tunnel. Since we call
++ * isp_tunnel() directly (skipping ak_vpss_osd_set_param entirely), we must
++ * put the RAW code in the struct ourselves -- using the small op number
++ * here was the bug that made the very first flash produce no visible
++ * overlay. */
++#define OSD_OP_SET_REGION_ATTR       2            /* caller-facing op number (unused directly) */
++#define OSD_OP_SET_REGION_ATTR_RAW   0x40045003u   /* CONFIRMED: raw code op=2 rewrites to */
++#define OSD_OP_GET_DMA_BUF_A         3
++#define OSD_OP_GET_DMA_BUF_A_RAW     0x80045006u
++#define OSD_OP_GET_DMA_BUF_B         4
++#define OSD_OP_GET_DMA_BUF_B_RAW     0x80045005u
++#define OSD_OP_SET_OTHER             5
++#define OSD_OP_SET_OTHER_RAW         0x40045004u
++
++struct osd_region_attr {
++    uint32_t op;            /* +0x00 CONFIRMED: OSD_OP_SET_REGION_ATTR */
++    uint32_t chan_bit0;     /* +0x04 CONFIRMED: channel & 1 */
++    uint32_t region_id;     /* +0x08 CONFIRMED */
++    uint32_t enable;        /* +0x0c CONFIRMED: always 1 */
++    uint32_t stride_hint;   /* +0x10 BEST-EFFORT: buffer-unit-size * 3 in anyka_ipc; 0 here */
++    uint16_t x;             /* +0x14 CONFIRMED */
++    uint16_t y;             /* +0x16 CONFIRMED */
++    uint16_t width;         /* +0x18 CONFIRMED */
++    uint16_t height;        /* +0x1a CONFIRMED */
++    uint32_t pixel_format;  /* +0x1c CONFIRMED field exists: 1 or 2 observed */
++    uint16_t color_mode;    /* +0x20 CONFIRMED field exists: narrow range observed */
++    uint16_t _pad0;         /* +0x22 alignment */
++    uint32_t paddr;         /* +0x24 BEST-EFFORT: physical address of pixel buffer */
++    uint32_t vaddr_hint;    /* +0x28 BEST-EFFORT: kernel-side vaddr hint (0 if unused) */
++    uint8_t  _reserved[OSD_PAYLOAD_SIZE - 0x2c]; /* zeroed: unconfirmed tail */
++} __attribute__((packed));
++
++static struct osd_dma_buf g_osd_buf;
++static bool g_osd_ready = false;
++
++static int osd_push_canvas(void)
++{
++    struct osd_region_attr attr;
++    memset(&attr, 0, sizeof(attr));
++    attr.op           = OSD_OP_SET_REGION_ATTR_RAW;
++    attr.chan_bit0     = OSD_CHANNEL & 1;
++    attr.region_id     = OSD_REGION;
++    attr.enable        = 1;
++    attr.x             = OSD_POS_X;
++    attr.y             = OSD_POS_Y;
++    attr.width         = OSD_CANVAS_W;
++    attr.height        = OSD_CANVAS_H;
++    attr.pixel_format  = 1;   /* 8bpp grayscale-as-mono, matches canvas buffer layout above */
++    attr.color_mode    = 0;
++    attr.paddr         = g_osd_buf.paddr;
++
++    if (isp_tunnel(ISP_INNER_OSD_USER_PARAMS, &attr) < 0) {
++        fprintf(stderr, "[osd] ISP_INNER_OSD_USER_PARAMS (set region attr): %s\n", strerror(errno));
++        return -1;
++    }
++    return 0;
++}
++
++/* CONFIRMED (by decompilation of ak_osd_create_canvas): after op=2 ("set
++ * region attr") succeeds, anyka_ipc ALWAYS follows up with one op=4
++ * ("get dma mem buf") call before treating the canvas as usable -- if op=4
++ * fails, canvas creation itself is aborted with "OSD_GET_DMA_MEM_BUF
++ * failed !". This strongly suggests op=4 is a required activation/commit
++ * step, not merely an optional query: the driver may not start reading
++ * from the registered buffer until this completes. We don't need its
++ * returned fields (we already know our own buffer's address), just to
++ * complete the handshake once at setup. */
++static int osd_commit_canvas(void)
++{
++    struct osd_region_attr attr;
++    memset(&attr, 0, sizeof(attr));
++    attr.op         = OSD_OP_GET_DMA_BUF_B_RAW;
++    attr.chan_bit0  = OSD_CHANNEL & 1;
++    attr.region_id  = OSD_REGION;
++
++    if (isp_tunnel(ISP_INNER_OSD_USER_PARAMS, &attr) < 0) {
++        fprintf(stderr, "[osd] ISP_INNER_OSD_USER_PARAMS (get dma buf): %s\n", strerror(errno));
++        return -1;
++    }
++    return 0;
++}
++
++/* -------------------------------------------------------------------------
++ * Refresh thread (CONFIRMED timestamp format, reproduced verbatim from
++ * anyka_ipc's FUN_000c49ac — plain time()/localtime()/sprintf, nothing
++ * device-specific).
++ * ------------------------------------------------------------------------- */
++
++static pthread_t g_osd_tid;
++
++static void osd_format_now(char *buf, size_t buflen)
++{
++    time_t now = time(NULL);
++    struct tm tmv;
++    localtime_r(&now, &tmv);
++    snprintf(buf, buflen, "%04d-%02d-%02d %02d:%02d:%02d",
++              tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
++              tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
++}
++
++static void *osd_loop(void *arg)
++{
++    (void)arg;
++    char text[OSD_STR_MAXLEN + 1];
++    char last[OSD_STR_MAXLEN + 1] = {0};
++
++    while (1) {
++        osd_format_now(text, sizeof(text));
++        if (strcmp(text, last) != 0) {
++            osd_dma_sync(g_osd_buf.share_fd, /*end=*/0);
++            memset(g_osd_buf.vaddr, 0, g_osd_buf.len); /* bg = 0 (black) */
++            osd_blit_string((uint8_t *)g_osd_buf.vaddr, OSD_CANVAS_W,
++                             0, 0, text, /*fg=*/255, /*bg=*/0);
++            osd_dma_sync(g_osd_buf.share_fd, /*end=*/1);
++            if (osd_push_canvas() < 0) {
++                fprintf(stderr, "[osd] push failed; will retry next tick\n");
++            }
++            strncpy(last, text, sizeof(last));
++        }
++        sleep(1);
++    }
++    return NULL;
++}
++
++int osd_start(void)
++{
++    if (osd_font_load() < 0) {
++        fprintf(stderr, "[osd] font load failed; OSD disabled\n");
++        return -1;
++    }
++
++    size_t canvas_bytes = (size_t)OSD_CANVAS_W * OSD_CANVAS_H;
++    if (osd_dma_alloc(canvas_bytes, &g_osd_buf) < 0) {
++        fprintf(stderr, "[osd] DMA buffer alloc failed; OSD disabled\n");
++        return -1;
++    }
++
++    memset(g_osd_buf.vaddr, 0, g_osd_buf.len);
++    g_osd_ready = true;
++
++    if (osd_push_canvas() < 0) {
++        fprintf(stderr, "[osd] initial region-attr push failed; continuing anyway\n");
++    } else if (osd_commit_canvas() < 0) {
++        fprintf(stderr, "[osd] get-dma-buf commit failed; overlay may not become visible\n");
++    }
++
++    if (pthread_create(&g_osd_tid, NULL, osd_loop, NULL) != 0) {
++        perror("[osd] pthread_create");
++        g_osd_ready = false;
++        return -1;
++    }
++
++    printf("[ak_rtsp] OSD: date/time overlay thread started (best-effort VPSS struct — "
++           "watch stderr for ISP_INNER_OSD_USER_PARAMS errors)\n");
++    return 0;
++}
+diff --git a/src/ak_rtsp/osd.h b/src/ak_rtsp/osd.h
+new file mode 100644
+index 0000000..46678db
+--- /dev/null
++++ b/src/ak_rtsp/osd.h
+@@ -0,0 +1,14 @@
++#pragma once
++
++/* On-screen date/time overlay, burned into the hardware VI->VENC path via
++ * the ISP's OSD canvas (ISP_INNER_OSD_USER_PARAMS), not a software pixel
++ * overlay — the main 1920x1080 channel never passes through userspace
++ * per-frame, so a naive YUV-buffer overlay would not reach the encoder.
++ * See docs/ for the full reverse-engineering trail (anyka_ipc's
++ * ak_osd_ex_..., ak_osd_..., ak_vpss_osd_set_param, font format, ION buffer).
++ *
++ * Call once after venc_activate() (ISP + VI + VENC all bound) and before
++ * the main loop. Starts its own thread; never blocks the caller. Returns
++ * -1 and leaves the stream running OSD-less on any failure (non-fatal by
++ * design — video must keep working even if OSD can't be set up). */
++int osd_start(void);

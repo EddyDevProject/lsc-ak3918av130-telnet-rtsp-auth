@@ -28,6 +28,7 @@ C/shell patches for persistent access and stream auth.
 | Python `nc` receiver for the 8-partition backup | No `netcat`-to-multiple-files tool was provided | [`tools/backup_recv.py`](tools/backup_recv.py) |
 | Permanent root telnet, independent of the SD card | Stock `service.sh` deletes `/etc/config/shadow` and never starts `telnetd`; the community SD-hijack only re-does this for one boot | [`patches/0001-permanent-telnet-and-known-password.patch`](patches/0001-permanent-telnet-and-known-password.patch), [`docs/05-permanent-telnet-patch.md`](docs/05-permanent-telnet-patch.md) |
 | RTSP Basic Auth on the stream | Upstream `ak_rtsp` has no authentication at all | [`patches/0002-rtsp-basic-auth.patch`](patches/0002-rtsp-basic-auth.patch), [`docs/06-rtsp-basic-auth-patch.md`](docs/06-rtsp-basic-auth-patch.md) |
+| ⚠️ On-screen date/time overlay — **not working, not applied** | Reverse-engineering notes on the camera's hardware OSD/VPSS path, kept for whoever resumes this | [`patches/0003-osd-overlay-wip-not-working.patch`](patches/0003-osd-overlay-wip-not-working.patch), [`docs/07-osd-overlay-reverse-engineering-wip.md`](docs/07-osd-overlay-reverse-engineering-wip.md) |
 
 ## Credits — the actual firmware work
 
