@@ -29,6 +29,7 @@ C/shell patches for persistent access and stream auth.
 | Permanent root telnet, independent of the SD card | Stock `service.sh` deletes `/etc/config/shadow` and never starts `telnetd`; the community SD-hijack only re-does this for one boot | [`patches/0001-permanent-telnet-and-known-password.patch`](patches/0001-permanent-telnet-and-known-password.patch), [`docs/05-permanent-telnet-patch.md`](docs/05-permanent-telnet-patch.md) |
 | RTSP Basic Auth on the stream | Upstream `ak_rtsp` has no authentication at all | [`patches/0002-rtsp-basic-auth.patch`](patches/0002-rtsp-basic-auth.patch), [`docs/06-rtsp-basic-auth-patch.md`](docs/06-rtsp-basic-auth-patch.md) |
 | Day/night switching fix | The automatic switch stopped working after the first change, leaving the IR LEDs on | [`patches/0004-night-mode-lock.patch`](patches/0004-night-mode-lock.patch), [`docs/08-night-mode-lock.md`](docs/08-night-mode-lock.md) |
+| Hardening | Tuning port 8091 has no authentication; the default telnet password is public | [`patches/0005-control-port-local-only.patch`](patches/0005-control-port-local-only.patch), [`docs/09-hardening.md`](docs/09-hardening.md) |
 | ⚠️ On-screen date/time overlay — **not working, not applied** | Reverse-engineering notes on the camera's hardware OSD/VPSS path, kept for whoever resumes this | [`patches/0003-osd-overlay-wip-not-working.patch`](patches/0003-osd-overlay-wip-not-working.patch), [`docs/07-osd-overlay-reverse-engineering-wip.md`](docs/07-osd-overlay-reverse-engineering-wip.md) |
 
 ## Credits — the actual firmware work
@@ -75,6 +76,8 @@ the patches here on top.
    and [`docs/06-rtsp-basic-auth-patch.md`](docs/06-rtsp-basic-auth-patch.md).
 6. **Fix day/night switching:** apply `0004`, rebuild, reflash. See
    [`docs/08-night-mode-lock.md`](docs/08-night-mode-lock.md).
+7. **Harden it:** apply `0005` and replace the default telnet password. See
+   [`docs/09-hardening.md`](docs/09-hardening.md).
 
 ## Hardware
 
