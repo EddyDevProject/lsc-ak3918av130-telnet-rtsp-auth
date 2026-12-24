@@ -1,0 +1,49 @@
+diff --git a/src/ak_rtsp/night.c b/src/ak_rtsp/night.c
+index 68dcafb..bca286e 100644
+--- a/src/ak_rtsp/night.c
++++ b/src/ak_rtsp/night.c
+@@ -71,13 +71,6 @@ void night_get_tuning(night_tuning_t *out) { *out = g_tuning; }
+ void night_set_tuning(const night_tuning_t *in) { g_tuning = *in; }
+ int  night_is_night(void) { return g_is_night; }
+ 
+-static long long now_ms(void)
+-{
+-    struct timespec ts;
+-    clock_gettime(CLOCK_MONOTONIC, &ts);
+-    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+-}
+-
+ static void set_frame_rate(int fps, int vts)
+ {
+     uint32_t frame_rate[4] = { (uint32_t)fps, (uint32_t)vts, 8, (uint32_t)fps };
+@@ -161,7 +154,10 @@ static void *night_loop(void *arg)
+ {
+     (void)arg;
+     int       confirm    = 0;
+-    long long lock_until = 0;
++    /* Anti-flap lock counted in poll iterations: clock_gettime() does not fill
++     * the timespec on this camera, which left a time-based lock stuck forever
++     * after the first automatic switch. */
++    int       lock_left  = 0;
+ 
+     printf("[night] auto day/night monitor started (poll=%dms)\n", POLL_US / 1000);
+ 
+@@ -182,8 +178,7 @@ static void *night_loop(void *arg)
+             continue;
+         }
+ 
+-        long long now = now_ms();
+-        if (now < lock_until) continue;  /* anti-flap lock active */
++        if (lock_left > 0) { lock_left--; continue; }  /* anti-flap lock active */
+ 
+         int      lum;
+         uint32_t hw_exp, hw_sgain, hw_isp;
+@@ -198,7 +193,7 @@ static void *night_loop(void *arg)
+                 if (g_is_night) switch_to_day(); else switch_to_night();
+                 g_is_night = !g_is_night;
+                 confirm    = 0;
+-                lock_until = now + t.lock_ms;
++                lock_left  = t.lock_ms / (POLL_US / 1000);
+             }
+         } else {
+             confirm = 0;
